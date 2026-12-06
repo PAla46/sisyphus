@@ -333,12 +333,12 @@ def collect_management(mgmt: AwsClient, raw: Path, prod_account: str, mgmt_accou
 def collect_credential_report(client: AwsClient, raw: Path, errors: list) -> list[dict]:
     client.call(["iam", "generate-credential-report"], allow_fail=True)
     content = None
-    for _ in range(8):
+    for _ in range(30):
         response = client.call(["iam", "get-credential-report"], allow_fail=True)
         if response and response.get("State") == "COMPLETE" and response.get("Content"):
             content = response["Content"]
             break
-        time.sleep(1)
+        time.sleep(2)
     if not content:
         errors.append({"account": client.label, "region": "", "command": "iam get-credential-report",
                        "error": "Credential report unavailable; IAM console-login status will be unknown."})
@@ -740,9 +740,22 @@ def load_roster(path: str | None) -> set[str]:
 
 def person_aliases(person: dict) -> set[str]:
     values = set()
-    for key in ("UserName", "DisplayName", "Name"):
-        if person.get(key):
-            values.add(normalize(person[key]))
+    for key in ("UserName", "DisplayName"):
+        value = person.get(key)
+        if isinstance(value, str) and value.strip():
+            values.add(normalize(value))
+    name = person.get("Name")
+    if isinstance(name, dict):
+        for key in ("Formatted", "GivenName", "FamilyName", "MiddleName"):
+            value = name.get(key)
+            if isinstance(value, str) and value.strip():
+                values.add(normalize(value))
+        combined = " ".join(
+            str(name.get(k)) for k in ("GivenName", "MiddleName", "FamilyName")
+            if isinstance(name.get(k), str) and name.get(k).strip()
+        )
+        if combined:
+            values.add(normalize(combined))
     for email in person.get("Emails", []) or []:
         address = email.get("Value") if isinstance(email, dict) else str(email)
         if address:
@@ -852,13 +865,19 @@ def build_identity_rows(accounts: dict, idc: dict | None, roster: set[str], erro
                     members = group_members.get(principal_id, [])
                     group_name = (idc_group_map.get(principal_id) or {}).get("DisplayName", principal_id)
                 if not members:
-                    rows.append({
-                        "account": label, "account_id": bundle["account_id"], "identity": f"Unresolved group {group_name}",
-                        "aliases": set(), "source": f"Identity Center / {pset_name}",
-                        "role_or_pset": role_name or pset_name, "console": "Yes", "mfa": "Identity Center",
-                        "last_used": "N/A", "conditions": "Group members unavailable",
-                        "capabilities": statuses, "boundary": False,
-                    })
+                    if assignment.get("PrincipalType") == "GROUP":
+                        # An empty group assignment grants access to no resolved user.
+                        continue
+                    else:
+                        short_id = str(principal_id)[:8]
+                        rows.append({
+                            "account": label, "account_id": bundle["account_id"],
+                            "identity": f"Identity Center user record unavailable ({short_id}…)",
+                            "aliases": set(), "source": f"Identity Center / {pset_name}",
+                            "role_or_pset": role_name or pset_name, "console": "Yes", "mfa": "Identity Center",
+                            "last_used": "N/A", "conditions": "Assignment exists but identity record was not returned",
+                            "capabilities": statuses, "boundary": False,
+                        })
                 for user_id in members:
                     user = idc_user_map.get(user_id, {"UserId": user_id, "UserName": user_id})
                     display = user.get("DisplayName") or user.get("UserName") or user_id
