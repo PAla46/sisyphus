@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`aws_server_access_review.py` is a read-only CloudShell assessment for an AWS Organization. It identifies **technical AWS paths that could bypass Arcon**, the client's approved server-access method.
+`sisyphus.py` is a read-only CloudShell assessment for an AWS Organization. It identifies **technical AWS paths that could bypass Arcon**, the client's approved server-access method.
 
 It reviews both the management and production accounts and answers four questions:
 
@@ -22,6 +22,58 @@ It reviews both the management and production accounts and answers four question
 4. **What access was actually observed?**
    - CloudTrail management-event history for launch, SSM, Instance Connect, serial console, key, password and console-login events.
    - SSM session history.
+
+## Quick start (recommended)
+
+No account IDs, mode, or `chmod` are normally required.
+
+### Management CloudShell
+
+```bash
+python3 sisyphus.py
+```
+
+The script auto-detects the management account and discovers Prod from the organization account names. It writes:
+
+```text
+server-access-management/management_bundle.json.gz
+```
+
+Download that file from CloudShell.
+
+### Production CloudShell
+
+Open CloudShell in the production account and run:
+
+```bash
+python3 sisyphus.py
+```
+
+It auto-detects that the current account is a member account and writes:
+
+```text
+server-access-prod/prod_bundle.json.gz
+```
+
+Download that file.
+
+### Local workstation
+
+Put both bundles in the current directory, then run:
+
+```bash
+python3 sisyphus.py --mode merge
+```
+
+The merge auto-finds `management_bundle.json.gz` and `prod_bundle.json.gz`, automatically uses `./arcon-approved-users.csv` when present, and writes `server-access-final/server_access_report.html`.
+
+If account discovery is ambiguous, these optional environment variables can be set without changing the command:
+
+```bash
+export PROD_ACCOUNT_NAME="<production-account-name>"
+export MGMT_ACCOUNT_ID="<management-account-id>"
+export PROD_ACCOUNT_ID="<production-account-id>"
+```
 
 ## Why Arcon is not queried directly
 
@@ -95,19 +147,13 @@ The production role/profile needs the same account-level read permissions for IA
 
 Recommended managed policies for the audit role are `SecurityAudit` and `ReadOnlyAccess`, plus the explicit `sso-admin`/`identitystore` read permissions above. **Do not use write permissions for this assessment.**
 
-## Running
+## Advanced running options
 
-Make the script executable:
-
-```bash
-chmod +x aws_server_access_review.py
-```
-
-### Option A: management CloudShell assumes the standard organization role
+### Option A: legacy single run using cross-account role assumption
 
 ```bash
-./aws_server_access_review.py \
-  --management-profile default \
+python3 sisyphus.py \
+  --mode full \
   --prod-role-arn arn:aws:iam::<production-account-id>:role/OrganizationAccountAccessRole \
   --management-account-id <management-account-id> \
   --prod-account-id <production-account-id> \
@@ -117,12 +163,13 @@ chmod +x aws_server_access_review.py
   --arcon-roster ./arcon-approved-users.csv
 ```
 
-### Option B: separate AWS CLI profiles
+### Option B: single run with two existing AWS CLI profiles
 
 If both accounts are configured as SSO profiles:
 
 ```bash
-./aws_server_access_review.py \
+python3 sisyphus.py \
+  --mode full \
   --management-profile management-readonly \
   --prod-profile production-readonly \
   --management-account-id <management-account-id> \
@@ -137,8 +184,8 @@ If both accounts are configured as SSO profiles:
 CloudTrail event-history collection performs multiple queries and can take several minutes. To run the entitlement and server-exposure review first:
 
 ```bash
-./aws_server_access_review.py \
-  --management-profile default \
+python3 sisyphus.py \
+  --mode full \
   --prod-role-arn arn:aws:iam::<production-account-id>:role/OrganizationAccountAccessRole \
   --skip-cloudtrail \
   --skip-containers
@@ -155,10 +202,10 @@ Useful options:
 
 ## Output
 
-The script creates a timestamped folder with:
+Depending on the mode, results are written to `server-access-management/`, `server-access-prod/`, or `server-access-final/`:
 
 ```text
-server-access-review-YYYYMMDD-HHMMSS/
+server-access-final/
 ├── server_access_report.html       Management-ready report
 ├── server_access_report.md         Markdown version
 ├── identity_access.csv             Full principal/account entitlement matrix
@@ -209,7 +256,7 @@ The script can run **without any cross-account role assumption** by collecting e
 ### Step 1 — Management CloudShell
 
 ```bash
-./aws_server_access_review.py \
+python3 sisyphus.py \
   --mode collect-management \
   --management-account-id <management-account-id> \
   --prod-account-id <production-account-id> \
@@ -229,7 +276,7 @@ Download:
 Open CloudShell while signed into the production account. Do **not** pass `--prod-role-arn`:
 
 ```bash
-./aws_server_access_review.py \
+python3 sisyphus.py \
   --mode collect-prod \
   --management-account-id <management-account-id> \
   --prod-account-id <production-account-id> \
@@ -246,7 +293,7 @@ Download:
 ### Step 3 — Merge locally, with no AWS credentials
 
 ```bash
-python3 aws_server_access_review.py \
+python3 sisyphus.py \
   --mode merge \
   --management-bundle ./management_bundle.json.gz \
   --prod-bundle ./prod_bundle.json.gz \
@@ -294,7 +341,7 @@ aws sts get-caller-identity --profile production-readonly
 Then run **without** `--prod-role-arn`:
 
 ```bash
-./aws_server_access_review.py \
+python3 sisyphus.py \
   --management-profile management-readonly \
   --prod-profile production-readonly \
   --management-account-id <management-account-id> \

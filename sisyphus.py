@@ -35,11 +35,14 @@ import urllib.parse
 from collections import Counter, defaultdict
 from pathlib import Path
 
-VERSION = "1.1"
-DEFAULT_MGMT_ACCOUNT = ""
-DEFAULT_PROD_ACCOUNT = ""
-DEFAULT_REGIONS = "ap-south-1,ap-south-2"
-DEFAULT_PROD_ROLE = "OrganizationAccountAccessRole"
+VERSION = "1.2"
+DEFAULT_MGMT_ACCOUNT = os.environ.get("MGMT_ACCOUNT_ID", "")
+DEFAULT_PROD_ACCOUNT = os.environ.get("PROD_ACCOUNT_ID", "")
+DEFAULT_REGIONS = os.environ.get("AWS_REVIEW_REGIONS", "ap-south-1,ap-south-2")
+DEFAULT_IDC_REGION = os.environ.get("IDC_REGION", "ap-south-1")
+DEFAULT_ARCON_ROSTER = os.environ.get("ARCON_ROSTER", "")
+DEFAULT_PROD_ROLE = os.environ.get("PROD_ROLE_NAME", "OrganizationAccountAccessRole")
+DEFAULT_PROD_NAME = os.environ.get("PROD_ACCOUNT_NAME", "prod")
 REDACTED = "<redacted>"
 
 CAPABILITIES = [
@@ -1209,6 +1212,119 @@ def read_bundle(path: str) -> dict:
     return payload
 
 
+
+def current_account(client: AwsClient) -> str:
+    identity = client.call(["sts", "get-caller-identity"], allow_fail=True)
+    if not identity or not identity.get("Account"):
+        raise RuntimeError("Unable to resolve the current AWS account. Check CloudShell credentials.")
+    return identity["Account"]
+
+
+def idc_instance_owner(client: AwsClient, regions: list[str], preferred: str) -> tuple[str | None, str | None]:
+    candidates = []
+    for region in [preferred, "ap-south-1", "us-east-1", *regions]:
+        if region and region not in candidates:
+            candidates.append(region)
+    for region in candidates:
+        response = client.call(["sso-admin", "list-instances"], region=region, allow_fail=True)
+        instances = (response or {}).get("Instances") or []
+        if instances:
+            return instances[0].get("OwnerAccountId"), region
+    return None, None
+
+
+def detect_mode(session: AwsClient, args, regions: list[str]) -> tuple[str, str, str | None]:
+    account = current_account(session)
+    org = session.call(["organizations", "describe-organization"], allow_fail=True) or {}
+    master = ((org.get("Organization") or {}).get("MasterAccountId"))
+    if args.mode != "auto":
+        return args.mode, account, master
+    if master:
+        return ("collect-management" if account == master else "collect-prod"), account, master
+    owner, _ = idc_instance_owner(session, regions, args.idc_region)
+    if owner:
+        return ("collect-management" if account == owner else "collect-prod"), account, owner
+    if args.management_account_id and account == args.management_account_id:
+        return "collect-management", account, master
+    if args.prod_account_id and account == args.prod_account_id:
+        return "collect-prod", account, master
+    aliases = session.call(["iam", "list-account-aliases"], allow_fail=True) or {}
+    alias_text = " ".join(aliases.get("AccountAliases") or []).casefold()
+    if "prod" in alias_text:
+        return "collect-prod", account, master
+    # Last-resort interactive check rather than silently misclassifying an account.
+    if sys.stdin.isatty():
+        answer = input(
+            f"\nCould not auto-detect whether account {account} is Prod or Management.\n"
+            "Is this the production/member account? [Y/n]: "
+        ).strip().lower()
+        return ("collect-prod" if answer in ("", "y", "yes") else "collect-management"), account, master
+    raise RuntimeError(
+        "Could not auto-detect the account role. Run with --mode collect-management or --mode collect-prod, "
+        "or set MGMT_ACCOUNT_ID / PROD_ACCOUNT_ID."
+    )
+
+
+def discover_prod_account(session: AwsClient, current: str, args) -> str:
+    if args.prod_account_id:
+        return args.prod_account_id
+    response = session.call(["organizations", "list-accounts"], allow_fail=True) or {}
+    accounts = [a for a in response.get("Accounts", []) if a.get("Status") == "ACTIVE"]
+    target = (args.prod_account_name or "prod").strip().casefold()
+    exact = [a for a in accounts if (a.get("Name") or "").strip().casefold() == target]
+    candidates = exact or [a for a in accounts if target in (a.get("Name") or "").casefold()]
+    candidates = [a for a in candidates if a.get("Id") != current]
+    if len(candidates) == 1:
+        return candidates[0]["Id"]
+    if len(candidates) > 1:
+        choices = ", ".join(f"{a.get('Name')} ({a.get('Id')})" for a in candidates)
+        raise RuntimeError(f"Multiple production account candidates: {choices}. Set --prod-account-id.")
+    raise RuntimeError(
+        "Unable to discover the production account. Set --prod-account-id or PROD_ACCOUNT_ID."
+    )
+
+
+def find_bundle(explicit: str | None, filename: str, default_dir: str) -> str:
+    if explicit:
+        return explicit
+    candidates = [Path.cwd() / filename, Path.cwd() / default_dir / filename]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    raise RuntimeError(
+        f"Could not find {filename}. Place it in the current directory or pass its path explicitly."
+    )
+
+
+def resolve_default_roster(value: str | None) -> str | None:
+    if value:
+        return value
+    local = Path.cwd() / "arcon-approved-users.csv"
+    return str(local) if local.is_file() else None
+
+
+def resolve_split_accounts(client: AwsClient, mode: str, current: str, master: str | None,
+                           args, regions: list[str]) -> tuple[str, str]:
+    if mode == "collect-prod":
+        if args.prod_account_id and args.prod_account_id != current:
+            raise RuntimeError(
+                f"The active profile is account {current}, but --prod-account-id is {args.prod_account_id}. "
+                "Run this mode from the Prod CloudShell or a Prod read-only profile."
+            )
+        prod_id = current
+        management_id = master or args.management_account_id or ""
+        return management_id, prod_id
+    # Management collection or full mode.
+    management_id = master or args.management_account_id or current
+    if current != management_id:
+        raise RuntimeError(
+            f"{mode} must run in the management account, but the active account is {current}. "
+            "Use the management CloudShell/profile."
+        )
+    prod_id = discover_prod_account(client, current, args)
+    return management_id, prod_id
+
+
 def generate_report(out_root: Path, accounts: dict, idc_data: dict | None, regions: list[str],
                     lookback: int, errors: list, roster: set[str], commands: list) -> int:
     print("[*] Evaluating IAM and Identity Center entitlements...")
@@ -1288,56 +1404,63 @@ def generate_report(out_root: Path, accounts: dict, idc_data: dict | None, regio
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only AWS alternate server access review for management and production accounts.",
+        description="Read-only AWS alternate server access review. Default mode auto-collects the current account.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--mode", choices=["full", "collect-management", "collect-prod", "merge"], default="full",
-                        help="full uses cross-account role assumption; split modes avoid sts:AssumeRole.")
-    parser.add_argument("--management-profile", default=None, help="AWS CLI profile with read access to the management account.")
-    parser.add_argument("--prod-profile", default=None, help="AWS CLI profile with read access to the production account.")
-    parser.add_argument("--prod-role-arn", default=None, help=f"Role to assume in full mode (default: arn:aws:iam::<prod>:role/{DEFAULT_PROD_ROLE}).")
-    parser.add_argument("--management-account-id", default=DEFAULT_MGMT_ACCOUNT)
-    parser.add_argument("--prod-account-id", default=DEFAULT_PROD_ACCOUNT)
+    parser.add_argument("--mode", choices=["auto", "full", "collect-management", "collect-prod", "merge"], default="auto",
+                        help="auto collects the current account; merge builds the report from two downloaded bundles.")
+    parser.add_argument("--management-profile", default=None, help="Optional AWS CLI profile for the management account.")
+    parser.add_argument("--prod-profile", default=None, help="Optional AWS CLI profile for the production account.")
+    parser.add_argument("--prod-role-arn", default=None, help="Role for legacy full mode; not used by auto/split modes.")
+    parser.add_argument("--management-account-id", default=DEFAULT_MGMT_ACCOUNT,
+                        help="Optional; usually auto-detected from STS/Organizations.")
+    parser.add_argument("--prod-account-id", default=DEFAULT_PROD_ACCOUNT,
+                        help="Optional; auto-detected by account name in the management account.")
+    parser.add_argument("--prod-account-name", default=DEFAULT_PROD_NAME,
+                        help="Account-name pattern used to discover Prod when --prod-account-id is omitted.")
     parser.add_argument("--regions", default=DEFAULT_REGIONS, help="Comma-separated workload regions.")
-    parser.add_argument("--idc-region", default="ap-south-1", help="IAM Identity Center home/API region; script also tries us-east-1.")
+    parser.add_argument("--idc-region", default=DEFAULT_IDC_REGION,
+                        help="Identity Center API region; discovery also tries ap-south-1 and us-east-1.")
     parser.add_argument("--output-dir", default=None)
-    parser.add_argument("--bundle-out", default=None, help="Path for collect-management or collect-prod bundle.")
-    parser.add_argument("--management-bundle", default=None, help="Management bundle for --mode merge.")
-    parser.add_argument("--prod-bundle", default=None, help="Prod bundle for --mode merge.")
+    parser.add_argument("--bundle-out", default=None, help="Override the generated bundle path.")
+    parser.add_argument("--management-bundle", default=None)
+    parser.add_argument("--prod-bundle", default=None)
     parser.add_argument("--cloudtrail-lookback-days", type=int, default=30)
     parser.add_argument("--skip-cloudtrail", action="store_true")
     parser.add_argument("--skip-containers", action="store_true")
-    parser.add_argument("--arcon-roster", default=None, help="Optional CSV of approved PAM/Arcon users or emails.")
+    parser.add_argument("--arcon-roster", default=DEFAULT_ARCON_ROSTER,
+                        help="Optional approved-user CSV; defaults to ./arcon-approved-users.csv when present.")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
 
     regions = parse_accounts(args.regions)
     if not regions:
         parser.error("--regions must contain at least one region")
+    args.arcon_roster = resolve_default_roster(args.arcon_roster)
     if args.arcon_roster and not Path(args.arcon_roster).expanduser().is_file():
         parser.error(f"Arcon roster not found: {args.arcon_roster}")
-    if args.mode != "merge" and (not args.management_account_id or not args.prod_account_id):
-        parser.error("--management-account-id and --prod-account-id are required outside merge mode")
-    if args.mode == "merge" and (not args.management_bundle or not args.prod_bundle):
-        parser.error("--mode merge requires --management-bundle and --prod-bundle")
-
-    out_root = Path(args.output_dir or f"server-access-review-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}").expanduser().resolve()
-    raw = out_root / "raw"
-    raw.mkdir(parents=True, exist_ok=True)
-    os.chmod(out_root, 0o700)
-    errors, commands = [], []
-    print(f"[*] AWS alternate server access review v{VERSION} ({args.mode})")
-    print(f"[*] Output: {out_root}")
     roster = load_roster(args.arcon_roster)
+    errors, commands = [], []
 
     if args.mode == "merge":
-        print("[*] Reading account bundles; no AWS calls will be made...")
-        mgmt_payload = read_bundle(args.management_bundle)
-        prod_payload = read_bundle(args.prod_bundle)
-        if mgmt_payload.get("management_account_id") != prod_payload.get("management_account_id"):
-            raise RuntimeError("Management bundles refer to different management account IDs.")
-        if mgmt_payload.get("prod_account_id") != prod_payload.get("prod_account_id"):
-            raise RuntimeError("Management and Prod bundles refer to different production account IDs.")
+        out_root = Path(args.output_dir or "server-access-final").expanduser().resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        os.chmod(out_root, 0o700)
+        print(f"[*] AWS alternate server access review v{VERSION} (offline merge)")
+        print(f"[*] Output: {out_root}")
+        mgmt_path = find_bundle(args.management_bundle, "management_bundle.json.gz", "server-access-management")
+        prod_path = find_bundle(args.prod_bundle, "prod_bundle.json.gz", "server-access-prod")
+        print(f"[*] Management bundle: {mgmt_path}")
+        print(f"[*] Production bundle: {prod_path}")
+        mgmt_payload = read_bundle(mgmt_path)
+        prod_payload = read_bundle(prod_path)
+        mgmt_id = mgmt_payload.get("management_account_id")
+        prod_id = prod_payload.get("prod_account_id")
+        mgmt_from_prod = prod_payload.get("management_account_id")
+        if mgmt_id and mgmt_from_prod and mgmt_id != mgmt_from_prod:
+            raise RuntimeError("The two bundles refer to different management account IDs.")
+        if mgmt_payload.get("prod_account_id") and prod_id and mgmt_payload.get("prod_account_id") != prod_id:
+            raise RuntimeError("The two bundles refer to different production account IDs.")
         accounts = {}
         accounts.update(prod_payload.get("accounts", {}))
         accounts.update(mgmt_payload.get("accounts", {}))
@@ -1350,13 +1473,41 @@ def main() -> int:
         return generate_report(out_root, accounts, mgmt_payload.get("identity_center"), merged_regions or regions,
                                lookback, errors, roster, commands)
 
-    if args.mode == "collect-management":
+    # Resolve the current account and choose the appropriate split-collection mode.
+    if args.mode == "collect-prod":
+        session_profile = args.prod_profile
+    elif args.mode in ("collect-management", "full"):
+        session_profile = args.management_profile
+    else:
+        session_profile = None
+    detection_errors = []
+    session = AwsClient("detector", detection_errors, commands, profile=session_profile)
+    mode, current, master = detect_mode(session, args, regions)
+    args.mode = mode
+    print(f"[*] AWS alternate server access review v{VERSION} ({mode})")
+    print(f"[*] Current account: {current}")
+
+    management_id, prod_id = resolve_split_accounts(session, mode, current, master, args, regions)
+    args.management_account_id = management_id
+    args.prod_account_id = prod_id
+    if mode == "collect-prod":
+        print(f"[*] Production account: {prod_id}")
+    else:
+        print(f"[*] Management account: {management_id}")
+        print(f"[*] Production account: {prod_id}")
+
+    if mode == "collect-management":
+        out_root = Path(args.output_dir or "server-access-management").expanduser().resolve()
+        raw = out_root / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        os.chmod(out_root, 0o700)
+        print(f"[*] Output: {out_root}")
         mgmt = AwsClient("management", errors, commands, profile=args.management_profile)
         print("[*] Collecting management, organization and Identity Center data...")
-        management = collect_management(mgmt, raw, args.prod_account_id, args.management_account_id,
+        management = collect_management(mgmt, raw, prod_id, management_id,
                                         args.idc_region, regions, errors)
         print("[*] Collecting management account resources...")
-        mgmt_bundle = collect_account("management", mgmt, args.management_account_id, regions, out_root, errors,
+        mgmt_bundle = collect_account("management", mgmt, management_id, regions, out_root, errors,
                                       skip_cloudtrail=args.skip_cloudtrail, skip_containers=args.skip_containers,
                                       lookback_days=args.cloudtrail_lookback_days)
         mgmt_bundle["idc"] = management.get("idc")
@@ -1364,45 +1515,52 @@ def main() -> int:
         bundle_path = Path(args.bundle_out).expanduser() if args.bundle_out else out_root / "management_bundle.json.gz"
         write_bundle(bundle_path, payload)
         print(f"[✓] Management bundle: {bundle_path}")
-        print("[*] Download this file, then run collect-prod in the Prod CloudShell.")
+        print("[*] Download it from CloudShell, then run `python3 sisyphus.py` in the Prod CloudShell.")
         if errors:
-            print(f"[!] {len(errors)} collection gaps; details are in the bundle.")
+            print(f"[!] {len(errors)} collection gaps are recorded in the bundle.")
         return 0
 
-    if args.mode == "collect-prod":
-        # Deliberately no assume-role call. Use the current Prod CloudShell identity or --prod-profile.
+    if mode == "collect-prod":
+        out_root = Path(args.output_dir or "server-access-prod").expanduser().resolve()
+        raw = out_root / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        os.chmod(out_root, 0o700)
+        print(f"[*] Output: {out_root}")
         prod = AwsClient("prod", errors, commands, profile=args.prod_profile)
-        print("[*] Collecting production account data without cross-account role assumption...")
-        production = collect_account("prod", prod, args.prod_account_id, regions, out_root, errors,
+        print("[*] Collecting production account data (no cross-account role assumption)...")
+        production = collect_account("prod", prod, prod_id, regions, out_root, errors,
                                      skip_cloudtrail=args.skip_cloudtrail, skip_containers=args.skip_containers,
                                      lookback_days=args.cloudtrail_lookback_days)
         payload = bundle_payload({"prod": production}, None, args, errors, commands)
         bundle_path = Path(args.bundle_out).expanduser() if args.bundle_out else out_root / "prod_bundle.json.gz"
         write_bundle(bundle_path, payload)
         print(f"[✓] Production bundle: {bundle_path}")
-        print("[*] Download this file, then merge it with the management bundle locally.")
+        print("[*] Download it, then run `python3 sisyphus.py --mode merge` locally.")
         if errors:
-            print(f"[!] {len(errors)} collection gaps; details are in the bundle.")
+            print(f"[!] {len(errors)} collection gaps are recorded in the bundle.")
         return 0
 
-    # Full mode: preserves the original single-run workflow for environments where assume-role works.
+    # Legacy full mode retained for organizations where cross-account role assumption works.
+    out_root = Path(args.output_dir or "server-access-full").expanduser().resolve()
+    raw = out_root / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_root, 0o700)
+    print(f"[*] Output: {out_root}")
     mgmt = AwsClient("management", errors, commands, profile=args.management_profile)
     prod_credentials = None
     if not args.prod_profile:
-        role_arn = args.prod_role_arn or f"arn:aws:iam::{args.prod_account_id}:role/{DEFAULT_PROD_ROLE}"
+        role_arn = args.prod_role_arn or f"arn:aws:iam::{prod_id}:role/{DEFAULT_PROD_ROLE}"
         print(f"[*] Assuming production role: {role_arn}")
         prod_credentials = request_account_credentials(mgmt, role_arn, errors)
     prod = AwsClient("prod", errors, commands, profile=args.prod_profile, credentials=prod_credentials)
-
     print("[*] Collecting management, organization and Identity Center data...")
-    management = collect_management(mgmt, raw, args.prod_account_id, args.management_account_id,
-                                    args.idc_region, regions, errors)
+    management = collect_management(mgmt, raw, prod_id, management_id, args.idc_region, regions, errors)
     print("[*] Collecting production account data...")
-    production = collect_account("prod", prod, args.prod_account_id, regions, out_root, errors,
+    production = collect_account("prod", prod, prod_id, regions, out_root, errors,
                                  skip_cloudtrail=args.skip_cloudtrail, skip_containers=args.skip_containers,
                                  lookback_days=args.cloudtrail_lookback_days)
     print("[*] Collecting management account resources...")
-    mgmt_bundle = collect_account("management", mgmt, args.management_account_id, regions, out_root, errors,
+    mgmt_bundle = collect_account("management", mgmt, management_id, regions, out_root, errors,
                                   skip_cloudtrail=args.skip_cloudtrail, skip_containers=args.skip_containers,
                                   lookback_days=args.cloudtrail_lookback_days)
     mgmt_bundle["idc"] = management.get("idc")
