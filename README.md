@@ -70,10 +70,21 @@ Download that file.
 Put both bundles in the current directory, then run:
 
 ```bash
-python3 sisyphus.py --mode merge
+python3 sisyphus.py --mode merge --source-ip <endpoint-ip>
 ```
 
 The merge auto-finds `management_bundle.json.gz` and `prod_bundle.json.gz`, uses `./arcon-approved-users.csv` when present, and writes `server-access-final/server_access_report.html`.
+
+If automatic credential-report collection failed, download the IAM credential report from each account console and pass both files during merge:
+
+```bash
+python3 sisyphus.py --mode merge \
+  --source-ip <endpoint-ip> \
+  --credential-report ./management-credentials.csv \
+  --credential-report ./production-credentials.csv
+```
+
+The report accounts for each CSV by the AWS account ID in the ARN, regardless of order.
 
 If you do not want to repeat the Prod ID, set it once:
 
@@ -216,6 +227,7 @@ Useful options:
 
 ```text
 --source-ip IP[,IP]          Test endpoint IPs against SG and NACL
+--credential-report FILE     Manual IAM credential CSV; repeat for each account
 --include-cloudtrail         Optional: also collect CloudTrail activity
 --skip-containers            Skip ECS and EKS inventory
 --output-dir PATH            Choose a specific output folder

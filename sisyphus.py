@@ -834,6 +834,44 @@ def load_roster(path: str | None) -> set[str]:
     return aliases
 
 
+def load_credential_reports(paths: list[str] | None) -> dict[str, list[dict]]:
+    result = {}
+    for value in paths or []:
+        path = Path(value).expanduser()
+        if not path.is_file():
+            raise RuntimeError(f"Credential report not found: {path}")
+        with path.open(newline="", encoding="utf-8-sig") as handle:
+            rows = list(csv.DictReader(handle))
+        account_id = None
+        for row in rows:
+            match = re.search(r"arn:aws:iam::(\d{12}):", row.get("arn", ""))
+            if match:
+                account_id = match.group(1)
+                break
+        if not account_id:
+            raise RuntimeError(f"Could not determine AWS account from credential report: {path}")
+        previous = result.get(account_id)
+        if not previous or path.stat().st_mtime >= previous[0]:
+            result[account_id] = (path.stat().st_mtime, rows, str(path))
+    return {account: value[1] for account, value in result.items()}
+
+
+def attach_credential_reports(accounts: dict, reports: dict[str, list[dict]], errors: list) -> list[dict]:
+    remaining = []
+    for error in errors:
+        if error.get("command") == "iam get-credential-report":
+            continue
+        remaining.append(error)
+    for label, bundle in accounts.items():
+        rows = reports.get(bundle.get("account_id", ""))
+        if rows:
+            bundle["credential_report"] = rows
+        else:
+            remaining.append({"account": label, "region": "", "command": "credential-report",
+                              "error": "No manual IAM credential report was supplied for this account."})
+    return remaining
+
+
 def person_aliases(person: dict) -> set[str]:
     values = set()
     for key in ("UserName", "DisplayName"):
@@ -1747,6 +1785,8 @@ def main() -> int:
     parser.add_argument("--skip-containers", action="store_true")
     parser.add_argument("--arcon-roster", default=DEFAULT_ARCON_ROSTER,
                         help="Optional approved-user CSV; defaults to ./arcon-approved-users.csv when present.")
+    parser.add_argument("--credential-report", action="append", default=[],
+                        help="Manual IAM credential-report CSV for offline merge; repeat for each account.")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
 
@@ -1785,6 +1825,10 @@ def main() -> int:
             raise RuntimeError(f"Expected prod and management bundles; got accounts: {sorted(accounts)}")
         errors = (mgmt_payload.get("errors") or []) + (prod_payload.get("errors") or [])
         commands = (mgmt_payload.get("commands") or []) + (prod_payload.get("commands") or [])
+        credential_reports = load_credential_reports(args.credential_report)
+        if credential_reports:
+            errors = attach_credential_reports(accounts, credential_reports, errors)
+            print(f"[*] Loaded manual credential reports for: {', '.join(sorted(credential_reports))}")
         merged_regions = sorted({r for b in accounts.values() for r in (b.get("regions") or {})})
         lookback = max(mgmt_payload.get("cloudtrail_lookback_days", 0), prod_payload.get("cloudtrail_lookback_days", 0))
         return generate_report(out_root, accounts, mgmt_payload.get("identity_center"), merged_regions or regions,
