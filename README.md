@@ -202,6 +202,60 @@ The report is an **entitlement and exposure review**, not an exploitation test. 
 Do not treat an empty result as evidence of no access if collection errors are present.
 
 
+## Workaround when `sts:AssumeRole` is unavailable
+
+The script can run **without any cross-account role assumption** by collecting each account separately:
+
+### Step 1 — Management CloudShell
+
+```bash
+./aws_server_access_review.py \
+  --mode collect-management \
+  --management-account-id <management-account-id> \
+  --prod-account-id <production-account-id> \
+  --regions ap-south-1,ap-south-2 \
+  --idc-region ap-south-1 \
+  --output-dir ./server-access-management
+```
+
+Download:
+
+```text
+./server-access-management/management_bundle.json.gz
+```
+
+### Step 2 — Production CloudShell
+
+Open CloudShell while signed into the production account. Do **not** pass `--prod-role-arn`:
+
+```bash
+./aws_server_access_review.py \
+  --mode collect-prod \
+  --management-account-id <management-account-id> \
+  --prod-account-id <production-account-id> \
+  --regions ap-south-1,ap-south-2 \
+  --output-dir ./server-access-prod
+```
+
+Download:
+
+```text
+./server-access-prod/prod_bundle.json.gz
+```
+
+### Step 3 — Merge locally, with no AWS credentials
+
+```bash
+python3 aws_server_access_review.py \
+  --mode merge \
+  --management-bundle ./management_bundle.json.gz \
+  --prod-bundle ./prod_bundle.json.gz \
+  --arcon-roster ./arcon-approved-users.csv \
+  --output-dir ./server-access-final
+```
+
+The merge is entirely offline and produces the same HTML/CSV report set. The bundles contain sensitive IAM, EC2, CloudTrail and identity data, so transfer and retain them securely.
+
 ## Troubleshooting: “Unable to assume Prod role”
 
 Having read-only access **inside the production account** does not mean your management-account CloudShell role can assume the production role. Two permissions are required:

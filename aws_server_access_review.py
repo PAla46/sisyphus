@@ -22,6 +22,7 @@ import base64
 import csv
 import datetime as dt
 import fnmatch
+import gzip
 import html
 import json
 import os
@@ -34,7 +35,7 @@ import urllib.parse
 from collections import Counter, defaultdict
 from pathlib import Path
 
-VERSION = "1.0"
+VERSION = "1.1"
 DEFAULT_MGMT_ACCOUNT = ""
 DEFAULT_PROD_ACCOUNT = ""
 DEFAULT_REGIONS = "ap-south-1,ap-south-2"
@@ -458,6 +459,9 @@ def collect_account(account_label: str, client: AwsClient, account_id: str, regi
         )
     bundle["auth"] = save_call(client, raw, "iam_authorization_details.json",
                                ["iam", "get-account-authorization-details"]) or {}
+    # Cache every attached policy document so the bundle can be analyzed offline after
+    # the two account-specific collection runs are merged.
+    bundle["policy_cache"] = collect_policy_cache(client, bundle["auth"], errors)
     bundle["summary"] = save_call(client, raw, "iam_account_summary.json",
                                   ["iam", "get-account-summary"]) or {}
     bundle["password_policy"] = save_call(client, raw, "iam_password_policy.json",
@@ -588,6 +592,11 @@ def policy_document(client: AwsClient, arn: str, cache: dict, errors: list, loca
     if local_docs and arn in local_docs:
         cache[arn] = local_docs[arn]
         return cache[arn]
+    if client is None:
+        errors.append({"account": "offline-merge", "region": "", "command": f"iam get-policy {arn}",
+                       "error": "Policy document was not cached in the collection bundle."})
+        cache[arn] = None
+        return None
     info = client.call(["iam", "get-policy", "--policy-arn", arn], allow_fail=True)
     if not info:
         errors.append({"account": client.label, "region": "", "command": f"iam get-policy {arn}",
@@ -617,6 +626,21 @@ def docs_for_attached(client: AwsClient, attached: list[dict], inline: list[dict
         if doc:
             documents.append({"source": f"inline:{entry.get('PolicyName', 'inline')}", "document": doc})
     return documents
+
+
+def collect_policy_cache(client: AwsClient, auth: dict, errors: list) -> dict:
+    """Resolve all attached managed-policy documents before producing an offline bundle."""
+    users, groups, roles, local_docs = auth_index(auth)
+    arns = set()
+    for collection in (users.values(), groups.values(), roles.values()):
+        for principal in collection:
+            for attached in principal.get("AttachedManagedPolicies", []) or []:
+                if attached.get("PolicyArn"):
+                    arns.add(attached["PolicyArn"])
+    cache = {}
+    for arn in sorted(arns):
+        policy_document(client, arn, cache, errors, local_docs)
+    return cache
 
 
 def auth_index(auth: dict):
@@ -755,10 +779,10 @@ def build_identity_rows(accounts: dict, idc: dict | None, roster: set[str], erro
 
     # IAM users.
     for label, bundle in accounts.items():
-        client = bundle["client"]
+        client = bundle.get("client")
         users, groups, roles, local_docs = auth_index(bundle.get("auth", {}))
         creds = parse_status(bundle.get("credential_report", []))
-        cache = {}
+        cache = dict(bundle.get("policy_cache") or {})
         for name, user in users.items():
             docs = user_documents(client, user, groups, cache, errors, local_docs)
             statuses, evidence = evaluate_documents(docs)
@@ -1139,41 +1163,229 @@ def render_markdown(meta, findings, rows, instances, exposure, observed, errors)
     return "\n".join(lines) + "\n"
 
 
+
+def bundle_payload(accounts: dict, management: dict | None, args, errors: list, commands: list) -> dict:
+    clean_accounts = {}
+    for label, bundle in accounts.items():
+        clean_accounts[label] = {k: v for k, v in bundle.items() if k != "client"}
+    return {
+        "bundle_format": "aws-server-access-review/1",
+        "version": VERSION,
+        "generated": utcnow(),
+        "management_account_id": args.management_account_id,
+        "prod_account_id": args.prod_account_id,
+        "regions": parse_accounts(args.regions),
+        "cloudtrail_lookback_days": args.cloudtrail_lookback_days,
+        "identity_center": (management or {}).get("idc") if management else None,
+        "organization": (management or {}).get("organization") if management else None,
+        "organization_accounts": (management or {}).get("accounts") if management else None,
+        "accounts": clean_accounts,
+        "errors": errors,
+        "commands": commands,
+    }
+
+
+def write_bundle(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, default=str)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def read_bundle(path: str) -> dict:
+    bundle_path = Path(path).expanduser()
+    if not bundle_path.is_file():
+        raise RuntimeError(f"Bundle not found: {bundle_path}")
+    if bundle_path.suffix == ".gz":
+        with gzip.open(bundle_path, "rt", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    else:
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    if payload.get("bundle_format") != "aws-server-access-review/1":
+        raise RuntimeError(f"Unsupported bundle format: {bundle_path}")
+    return payload
+
+
+def generate_report(out_root: Path, accounts: dict, idc_data: dict | None, regions: list[str],
+                    lookback: int, errors: list, roster: set[str], commands: list) -> int:
+    print("[*] Evaluating IAM and Identity Center entitlements...")
+    identity_rows, evidence = build_identity_rows(accounts, idc_data, roster, errors)
+    access_rows = [
+        r for r in identity_rows
+        if any(v.get("status") in ("Allow", "Conditional") for v in r.get("capabilities", {}).values())
+    ]
+    instances, exposure = analyze_instances(accounts)
+    observed = analyze_observed(accounts)
+    containers = {"ecs": [], "eks": []}
+    for bundle in accounts.values():
+        for region in bundle.get("regions", {}).values():
+            containers["ecs"] += region.get("containers", {}).get("ecs", [])
+            containers["eks"] += region.get("containers", {}).get("eks", [])
+    findings = build_findings(access_rows, instances, exposure, observed, idc_data, accounts, roster)
+
+    headers = ["account", "account_id", "identity", "source", "role_or_pset", "console", "mfa", "last_used", "conditions", "arcon"]
+    for key, label, _ in CAPABILITIES:
+        headers.append(key)
+    csv_rows = []
+    for row in identity_rows:
+        item = {k: row.get(k, "") for k in headers if k in row}
+        for key, label, _ in CAPABILITIES:
+            item[key] = row["capabilities"].get(key, {}).get("status", "No")
+        csv_rows.append(item)
+    report_csv(out_root / "identity_access.csv", headers, csv_rows)
+    report_csv(out_root / "instances.csv", list(instances[0].keys()) if instances else
+               ["Account", "Region", "InstanceId", "Name"], instances)
+    report_csv(out_root / "direct_exposure.csv", list(exposure[0].keys()) if exposure else
+               ["Account", "Region", "InstanceId", "Name"], exposure)
+    report_csv(out_root / "observed_access.csv",
+               ["Account", "Region", "Time", "AccessType", "Event", "Actor", "ActorType", "SourceIP", "Target", "Status", "Evidence"],
+               observed)
+    report_csv(out_root / "container_access.csv",
+               ["Region", "Type", "Name", "Status", "Detail", "Cluster"],
+               [{"Region": c.get("Region"), "Type": "ECS service", "Name": c.get("Service"), "Status": c.get("Status"),
+                 "Detail": "ExecuteCommand enabled" if c.get("EnableExecuteCommand") else "ExecuteCommand not enabled",
+                 "Cluster": c.get("Cluster")} for c in containers["ecs"]] +
+               [{"Region": c.get("Region"), "Type": "EKS cluster", "Name": c.get("Cluster"), "Status": c.get("Version"),
+                 "Detail": f"Public endpoint: {c.get('EndpointPublicAccess')}",
+                 "Cluster": f"Access entries: {len(c.get('AccessEntries', []))}"} for c in containers["eks"]])
+    report_csv(out_root / "collection_errors.csv", ["account", "region", "command", "error"], errors)
+    write_json(out_root / "policy_evidence.json", evidence)
+    account_ids = {label: bundle.get("account_id", "") for label, bundle in accounts.items()}
+    write_json(out_root / "report_data.json", {
+        "metadata": {"version": VERSION, "generated": utcnow(), "accounts": sorted(accounts),
+                     "account_ids": account_ids, "regions": regions, "idc": (idc_data or {}).get("instance", {}),
+                     "cloudtrail_lookback_days": lookback, "arcon_roster_supplied": bool(roster)},
+        "findings": findings, "identities": identity_rows, "instances": instances,
+        "direct_exposure": exposure, "observed": observed, "containers": containers, "errors": errors,
+    })
+    meta = {"generated": utcnow(), "regions": regions, "lookback": lookback,
+            "accounts": ["production", "management"]}
+    html_doc = render_html(meta, findings, access_rows, instances, exposure, observed, errors,
+                           containers, accounts, len(roster))
+    (out_root / "server_access_report.html").write_text(html_doc, encoding="utf-8")
+    md = render_markdown(meta, findings, access_rows, instances, exposure, observed, errors)
+    (out_root / "server_access_report.md").write_text(md, encoding="utf-8")
+    raw = out_root / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    write_json(raw / "collection_commands.json", commands)
+    for produced in out_root.iterdir():
+        if produced.is_file():
+            try:
+                produced.chmod(0o600)
+            except OSError:
+                pass
+    print(f"[✓] Report: {out_root / 'server_access_report.html'}")
+    print(f"[✓] Identity evidence: {out_root / 'identity_access.csv'}")
+    print(f"[✓] Observed access: {out_root / 'observed_access.csv'}")
+    print(f"[✓] Collection gaps: {len(errors)}")
+    if errors:
+        print("[!] Review collection_errors.csv before relying on the result.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only AWS alternate server access review for the management and production accounts.",
+        description="Read-only AWS alternate server access review for management and production accounts.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument("--mode", choices=["full", "collect-management", "collect-prod", "merge"], default="full",
+                        help="full uses cross-account role assumption; split modes avoid sts:AssumeRole.")
     parser.add_argument("--management-profile", default=None, help="AWS CLI profile with read access to the management account.")
     parser.add_argument("--prod-profile", default=None, help="AWS CLI profile with read access to the production account.")
-    parser.add_argument("--prod-role-arn", default=None, help=f"Role to assume from management (default: arn:aws:iam::<prod>:role/{DEFAULT_PROD_ROLE}).")
+    parser.add_argument("--prod-role-arn", default=None, help=f"Role to assume in full mode (default: arn:aws:iam::<prod>:role/{DEFAULT_PROD_ROLE}).")
     parser.add_argument("--management-account-id", default=DEFAULT_MGMT_ACCOUNT)
     parser.add_argument("--prod-account-id", default=DEFAULT_PROD_ACCOUNT)
     parser.add_argument("--regions", default=DEFAULT_REGIONS, help="Comma-separated workload regions.")
     parser.add_argument("--idc-region", default="ap-south-1", help="IAM Identity Center home/API region; script also tries us-east-1.")
     parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--bundle-out", default=None, help="Path for collect-management or collect-prod bundle.")
+    parser.add_argument("--management-bundle", default=None, help="Management bundle for --mode merge.")
+    parser.add_argument("--prod-bundle", default=None, help="Prod bundle for --mode merge.")
     parser.add_argument("--cloudtrail-lookback-days", type=int, default=30)
     parser.add_argument("--skip-cloudtrail", action="store_true")
     parser.add_argument("--skip-containers", action="store_true")
-    parser.add_argument("--arcon-roster", default=None, help="Optional CSV of approved Arcon users/emails.")
+    parser.add_argument("--arcon-roster", default=None, help="Optional CSV of approved PAM/Arcon users or emails.")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
 
     regions = parse_accounts(args.regions)
     if not regions:
         parser.error("--regions must contain at least one region")
-    if not args.management_account_id or not args.prod_account_id:
-        parser.error("--management-account-id and --prod-account-id are required")
     if args.arcon_roster and not Path(args.arcon_roster).expanduser().is_file():
         parser.error(f"Arcon roster not found: {args.arcon_roster}")
+    if args.mode != "merge" and (not args.management_account_id or not args.prod_account_id):
+        parser.error("--management-account-id and --prod-account-id are required outside merge mode")
+    if args.mode == "merge" and (not args.management_bundle or not args.prod_bundle):
+        parser.error("--mode merge requires --management-bundle and --prod-bundle")
+
     out_root = Path(args.output_dir or f"server-access-review-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}").expanduser().resolve()
     raw = out_root / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     os.chmod(out_root, 0o700)
     errors, commands = [], []
-    print(f"[*] AWS alternate server access review v{VERSION}")
+    print(f"[*] AWS alternate server access review v{VERSION} ({args.mode})")
     print(f"[*] Output: {out_root}")
+    roster = load_roster(args.arcon_roster)
 
+    if args.mode == "merge":
+        print("[*] Reading account bundles; no AWS calls will be made...")
+        mgmt_payload = read_bundle(args.management_bundle)
+        prod_payload = read_bundle(args.prod_bundle)
+        if mgmt_payload.get("management_account_id") != prod_payload.get("management_account_id"):
+            raise RuntimeError("Management bundles refer to different management account IDs.")
+        if mgmt_payload.get("prod_account_id") != prod_payload.get("prod_account_id"):
+            raise RuntimeError("Management and Prod bundles refer to different production account IDs.")
+        accounts = {}
+        accounts.update(prod_payload.get("accounts", {}))
+        accounts.update(mgmt_payload.get("accounts", {}))
+        if set(accounts) != {"prod", "management"}:
+            raise RuntimeError(f"Expected prod and management bundles; got accounts: {sorted(accounts)}")
+        errors = (mgmt_payload.get("errors") or []) + (prod_payload.get("errors") or [])
+        commands = (mgmt_payload.get("commands") or []) + (prod_payload.get("commands") or [])
+        merged_regions = sorted({r for b in accounts.values() for r in (b.get("regions") or {})})
+        lookback = max(mgmt_payload.get("cloudtrail_lookback_days", 0), prod_payload.get("cloudtrail_lookback_days", 0))
+        return generate_report(out_root, accounts, mgmt_payload.get("identity_center"), merged_regions or regions,
+                               lookback, errors, roster, commands)
+
+    if args.mode == "collect-management":
+        mgmt = AwsClient("management", errors, commands, profile=args.management_profile)
+        print("[*] Collecting management, organization and Identity Center data...")
+        management = collect_management(mgmt, raw, args.prod_account_id, args.management_account_id,
+                                        args.idc_region, regions, errors)
+        print("[*] Collecting management account resources...")
+        mgmt_bundle = collect_account("management", mgmt, args.management_account_id, regions, out_root, errors,
+                                      skip_cloudtrail=args.skip_cloudtrail, skip_containers=args.skip_containers,
+                                      lookback_days=args.cloudtrail_lookback_days)
+        mgmt_bundle["idc"] = management.get("idc")
+        payload = bundle_payload({"management": mgmt_bundle}, management, args, errors, commands)
+        bundle_path = Path(args.bundle_out).expanduser() if args.bundle_out else out_root / "management_bundle.json.gz"
+        write_bundle(bundle_path, payload)
+        print(f"[✓] Management bundle: {bundle_path}")
+        print("[*] Download this file, then run collect-prod in the Prod CloudShell.")
+        if errors:
+            print(f"[!] {len(errors)} collection gaps; details are in the bundle.")
+        return 0
+
+    if args.mode == "collect-prod":
+        # Deliberately no assume-role call. Use the current Prod CloudShell identity or --prod-profile.
+        prod = AwsClient("prod", errors, commands, profile=args.prod_profile)
+        print("[*] Collecting production account data without cross-account role assumption...")
+        production = collect_account("prod", prod, args.prod_account_id, regions, out_root, errors,
+                                     skip_cloudtrail=args.skip_cloudtrail, skip_containers=args.skip_containers,
+                                     lookback_days=args.cloudtrail_lookback_days)
+        payload = bundle_payload({"prod": production}, None, args, errors, commands)
+        bundle_path = Path(args.bundle_out).expanduser() if args.bundle_out else out_root / "prod_bundle.json.gz"
+        write_bundle(bundle_path, payload)
+        print(f"[✓] Production bundle: {bundle_path}")
+        print("[*] Download this file, then merge it with the management bundle locally.")
+        if errors:
+            print(f"[!] {len(errors)} collection gaps; details are in the bundle.")
+        return 0
+
+    # Full mode: preserves the original single-run workflow for environments where assume-role works.
     mgmt = AwsClient("management", errors, commands, profile=args.management_profile)
     prod_credentials = None
     if not args.prod_profile:
@@ -1194,84 +1406,11 @@ def main() -> int:
                                   skip_cloudtrail=args.skip_cloudtrail, skip_containers=args.skip_containers,
                                   lookback_days=args.cloudtrail_lookback_days)
     mgmt_bundle["idc"] = management.get("idc")
-
     accounts = {"prod": production, "management": mgmt_bundle}
     for bundle in accounts.values():
         bundle["client"] = prod if bundle is production else mgmt
-
-    print("[*] Evaluating IAM and Identity Center entitlements...")
-    roster = load_roster(args.arcon_roster)
-    identity_rows, evidence = build_identity_rows(accounts, management.get("idc"), roster, errors)
-    access_rows = [
-        r for r in identity_rows
-        if any(v.get("status") in ("Allow", "Conditional") for v in r.get("capabilities", {}).values())
-    ]
-    instances, exposure = analyze_instances(accounts)
-    observed = analyze_observed(accounts)
-    containers = {"ecs": [], "eks": []}
-    for bundle in accounts.values():
-        for region in bundle.get("regions", {}).values():
-            containers["ecs"] += region.get("containers", {}).get("ecs", [])
-            containers["eks"] += region.get("containers", {}).get("eks", [])
-    findings = build_findings(access_rows, instances, exposure, observed, management.get("idc"), accounts, roster)
-
-    headers = ["account","account_id","identity","source","role_or_pset","console","mfa","last_used","conditions","arcon"]
-    for key, label, _ in CAPABILITIES:
-        headers.append(key)
-    csv_rows = []
-    for row in identity_rows:
-        item = {k: row.get(k, "") for k in headers if k in row}
-        for key, label, _ in CAPABILITIES:
-            item[key] = row["capabilities"].get(key, {}).get("status", "No")
-        csv_rows.append(item)
-    report_csv(out_root / "identity_access.csv", headers, csv_rows)
-    report_csv(out_root / "instances.csv", list(instances[0].keys()) if instances else
-               ["Account","Region","InstanceId","Name"], instances)
-    report_csv(out_root / "direct_exposure.csv", list(exposure[0].keys()) if exposure else
-               ["Account","Region","InstanceId","Name"], exposure)
-    report_csv(out_root / "observed_access.csv",
-               ["Account","Region","Time","AccessType","Event","Actor","ActorType","SourceIP","Target","Status","Evidence"],
-               observed)
-    report_csv(out_root / "container_access.csv",
-               ["Region","Type","Name","Status","Detail","Cluster"],
-               [{"Region":c.get("Region"),"Type":"ECS service","Name":c.get("Service"),"Status":c.get("Status"),
-                 "Detail": "ExecuteCommand enabled" if c.get("EnableExecuteCommand") else "ExecuteCommand not enabled",
-                 "Cluster": c.get("Cluster")} for c in containers["ecs"]] +
-               [{"Region":c.get("Region"),"Type":"EKS cluster","Name":c.get("Cluster"),"Status":c.get("Version"),
-                 "Detail": f"Public endpoint: {c.get('EndpointPublicAccess')}",
-                 "Cluster": f"Access entries: {len(c.get('AccessEntries', []))}"} for c in containers["eks"]])
-    report_csv(out_root / "collection_errors.csv", ["account","region","command","error"], errors)
-    write_json(out_root / "policy_evidence.json", evidence)
-    write_json(out_root / "report_data.json", {
-        "metadata": {"version": VERSION, "generated": utcnow(), "accounts": ["production", "management"],
-                     "account_ids": {"production": args.prod_account_id, "management": args.management_account_id},
-                     "regions": regions, "idc": management.get("idc", {}).get("instance", {}) if management.get("idc") else {},
-                     "cloudtrail_lookback_days": args.cloudtrail_lookback_days, "arcon_roster_supplied": bool(args.arcon_roster)},
-        "findings": findings, "identities": identity_rows, "instances": instances,
-        "direct_exposure": exposure, "observed": observed, "containers": containers, "errors": errors,
-    })
-    meta = {"generated": utcnow(), "regions": regions, "lookback": args.cloudtrail_lookback_days,
-            "accounts": ["production", "management"]}
-    html_doc = render_html(meta, findings, access_rows, instances, exposure, observed, errors,
-                           containers, accounts, len(roster))
-    (out_root / "server_access_report.html").write_text(html_doc, encoding="utf-8")
-    md = render_markdown(meta, findings, access_rows, instances, exposure, observed, errors)
-    (out_root / "server_access_report.md").write_text(md, encoding="utf-8")
-    write_json(raw / "collection_commands.json", commands)
-    # Reports can contain staff identities and security findings; keep them owner-readable.
-    for produced in out_root.iterdir():
-        if produced.is_file():
-            try:
-                produced.chmod(0o600)
-            except OSError:
-                pass
-    print(f"[✓] Report: {out_root / 'server_access_report.html'}")
-    print(f"[✓] Identity evidence: {out_root / 'identity_access.csv'}")
-    print(f"[✓] Observed access: {out_root / 'observed_access.csv'}")
-    print(f"[✓] Collection gaps: {len(errors)}")
-    if errors:
-        print("[!] Review collection_errors.csv before relying on the result.")
-    return 0
+    return generate_report(out_root, accounts, management.get("idc"), regions,
+                           args.cloudtrail_lookback_days, errors, roster, commands)
 
 
 if __name__ == "__main__":
