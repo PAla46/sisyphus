@@ -1591,7 +1591,7 @@ def main() -> int:
     parser.add_argument("--management-account-id", default=DEFAULT_MGMT_ACCOUNT,
                         help="Optional; usually auto-detected from STS/Organizations.")
     parser.add_argument("--prod-account-id", default=DEFAULT_PROD_ACCOUNT,
-                        help="Optional; auto-detected by account name in the management account.")
+                        help="Production account ID; required for collect-management and validated in collect-prod.")
     parser.add_argument("--regions", default=DEFAULT_REGIONS, help="Comma-separated workload regions.")
     parser.add_argument("--idc-region", default=DEFAULT_IDC_REGION,
                         help="Identity Center API region; discovery also tries ap-south-1 and us-east-1.")
