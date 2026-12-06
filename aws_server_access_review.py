@@ -212,13 +212,22 @@ def decode_policy(value):
 
 
 def request_account_credentials(mgmt: AwsClient, role_arn: str, errors: list) -> dict:
+    error_count = len(mgmt.errors)
     response = mgmt.call([
         "sts", "assume-role",
         "--role-arn", role_arn,
         "--role-session-name", "ia-server-access-review",
     ], allow_fail=True)
     if not response or "Credentials" not in response:
-        raise RuntimeError(f"Unable to assume Prod role {role_arn}. Use --prod-profile with a working read-only profile.")
+        detail = ""
+        if len(mgmt.errors) > error_count:
+            detail = mgmt.errors[-1].get("error", "")
+        raise RuntimeError(
+            f"Unable to assume Prod role {role_arn}. "
+            f"AWS said: {detail or 'no additional error detail returned'}. "
+            "The caller needs sts:AssumeRole and the target role trust must allow it. "
+            "Alternatively use --management-profile and --prod-profile with two working read-only profiles."
+        )
     return response["Credentials"]
 
 

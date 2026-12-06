@@ -200,3 +200,53 @@ The report is an **entitlement and exposure review**, not an exploitation test. 
 - CloudTrail event history is restricted or older than 90 days.
 
 Do not treat an empty result as evidence of no access if collection errors are present.
+
+
+## Troubleshooting: “Unable to assume Prod role”
+
+Having read-only access **inside the production account** does not mean your management-account CloudShell role can assume the production role. Two permissions are required:
+
+1. The management caller must have `sts:AssumeRole` for the production role ARN.
+2. The production role trust policy must allow the management principal/account to assume it.
+
+Get the actual AWS error without printing temporary credentials:
+
+```bash
+aws sts get-caller-identity
+
+aws sts assume-role \
+  --role-arn arn:aws:iam::<production-account-id>:role/OrganizationAccountAccessRole \
+  --role-session-name server-access-diagnostic \
+  --query 'Credentials.Expiration' --output text
+```
+
+- `AccessDenied` / `not authorized to perform sts:AssumeRole` means the management identity needs the assume-role permission, subject to any SCP.
+- `is not authorized to perform sts:AssumeRole on resource` means the production role trust does not allow the management principal.
+- `NoSuchEntity` means the role name is wrong. Common alternatives include `OrganizationAccountAccessRole` and `AWSControlTowerExecution`.
+
+If Identity Center gives you separate management and production assignments, the simplest path is to configure two SSO profiles in CloudShell:
+
+```bash
+aws configure sso --profile management-readonly
+aws configure sso --profile production-readonly
+
+aws sso login --profile management-readonly --use-device-code
+aws sso login --profile production-readonly --use-device-code
+
+aws sts get-caller-identity --profile management-readonly
+aws sts get-caller-identity --profile production-readonly
+```
+
+Then run **without** `--prod-role-arn`:
+
+```bash
+./aws_server_access_review.py \
+  --management-profile management-readonly \
+  --prod-profile production-readonly \
+  --management-account-id <management-account-id> \
+  --prod-account-id <production-account-id> \
+  --regions ap-south-1,ap-south-2 \
+  --idc-region ap-south-1
+```
+
+CloudShell may not be able to open a browser. The `--use-device-code` option prints a URL and code that can be opened on your workstation.
