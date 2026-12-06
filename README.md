@@ -19,9 +19,13 @@ It reviews both the management and production accounts and answers four question
    - EC2 inventory, public IPs, IAM instance profiles, key pairs and SSM status.
    - Security-group ingress from `0.0.0.0/0` or `::/0`, especially SSH, RDP, WinRM or all ports.
    - EC2 Instance Connect endpoints and account-level serial-console enablement.
-4. **What access was actually observed?**
-   - CloudTrail management-event history for launch, SSM, Instance Connect, serial console, key, password and console-login events.
-   - SSM session history.
+4. **Can a specific endpoint actually reach the instance?**
+   - Security groups attached to each instance.
+   - The subnet network ACL.
+   - SSH, RDP and WinRM sources.
+   - Whether a supplied endpoint IP is permitted end-to-end by SG and NACL.
+
+CloudTrail is **not collected by default**. This is a configuration review. Use `--include-cloudtrail` only if activity history is explicitly required.
 
 ## Quick start (recommended)
 
@@ -147,7 +151,7 @@ eks:DescribeAccessEntry
 eks:ListAssociatedAccessPolicies
 ```
 
-The production role/profile needs the same account-level read permissions for IAM, EC2, SSM, CloudTrail, ECS and EKS.
+The production role/profile needs read access for IAM, EC2, SSM, ECS and EKS. CloudTrail is only needed when `--include-cloudtrail` is used.
 
 Recommended managed policies for the audit role are `SecurityAudit` and `ReadOnlyAccess`, plus the explicit `sso-admin`/`identitystore` read permissions above. **Do not use write permissions for this assessment.**
 
@@ -183,25 +187,38 @@ python3 sisyphus.py \
   --arcon-roster ./arcon-approved-users.csv
 ```
 
-### Faster first pass
+### Test one or more endpoint IPs against instance SGs and NACLs
 
-CloudTrail event-history collection performs multiple queries and can take several minutes. To run the entitlement and server-exposure review first:
+The merge is offline. Pass the workstation, VPN, Arcon, or office egress IP:
 
 ```bash
-python3 sisyphus.py \
-  --mode full \
-  --prod-role-arn arn:aws:iam::<production-account-id>:role/OrganizationAccountAccessRole \
-  --skip-cloudtrail \
-  --skip-containers
+python3 sisyphus.py --mode merge --source-ip 203.0.113.10
 ```
+
+Multiple endpoints:
+
+```bash
+python3 sisyphus.py --mode merge \
+  --source-ip 203.0.113.10,198.51.100.25
+```
+
+The report shows, per instance:
+
+- SSH/RDP/WinRM source CIDRs configured in attached security groups
+- Subnet NACL
+- `ALLOW` only when both SG and NACL permit the source IP
+- `DENY (SG)` when the endpoint is not in a matching security-group CIDR
+- `UNKNOWN` when a prefix-list rule cannot be resolved
+
+IAM permission alone does not establish direct SSH. The endpoint IP must be allowed by the SG/NACL, or the user must use SSM or an EC2 Instance Connect endpoint.
 
 Useful options:
 
 ```text
---skip-cloudtrail               Skip observed CloudTrail activity
---skip-containers               Skip ECS and EKS inventory
---cloudtrail-lookback-days 30   CloudTrail event-history lookback (maximum 90)
---output-dir PATH               Choose a specific output folder
+--source-ip IP[,IP]          Test endpoint IPs against SG and NACL
+--include-cloudtrail         Optional: also collect CloudTrail activity
+--skip-containers            Skip ECS and EKS inventory
+--output-dir PATH            Choose a specific output folder
 ```
 
 ## Output
@@ -215,7 +232,7 @@ server-access-final/
 ├── identity_access.csv             Full principal/account entitlement matrix
 ├── instances.csv                   EC2 inventory and exposure flags
 ├── direct_exposure.csv             Instances with world-open security groups
-├── observed_access.csv             CloudTrail and SSM session activity
+├── observed_access.csv             Empty unless --include-cloudtrail is used
 ├── container_access.csv            ECS/EKS access inventory
 ├── collection_errors.csv           Permission or collection gaps
 ├── policy_evidence.json            Matching policy statements and actions
@@ -235,7 +252,7 @@ Output files are permission-restricted because they contain staff identities and
 The report is an **entitlement and exposure review**, not an exploitation test. It does not prove that a person used an alternate path. Confirm findings with:
 
 - IAM Policy Simulator and the actual resource ARNs.
-- AWS CloudTrail events and SSM session history.
+- AWS CloudTrail events and SSM session history, when `--include-cloudtrail` is enabled.
 - Arcon session/approval records.
 - VPC route tables, network ACLs and security groups.
 - Business owners for legitimate administrative and automation use.
@@ -248,7 +265,7 @@ The report is an **entitlement and exposure review**, not an exploitation test. 
 - Production role name differs from `OrganizationAccountAccessRole`.
 - The selected regions are not enabled in an account.
 - EKS access-entry APIs are denied.
-- CloudTrail event history is restricted or older than 90 days.
+- CloudTrail event history is restricted or older than 90 days (only when `--include-cloudtrail` is used).
 
 Do not treat an empty result as evidence of no access if collection errors are present.
 
@@ -305,7 +322,7 @@ python3 sisyphus.py \
   --output-dir ./server-access-final
 ```
 
-The merge is entirely offline and produces the same HTML/CSV report set. The bundles contain sensitive IAM, EC2, CloudTrail and identity data, so transfer and retain them securely.
+The merge is entirely offline and produces the same HTML/CSV report set. The bundles contain sensitive IAM, EC2 and identity data, so transfer and retain them securely.
 
 ## Troubleshooting: “Unable to assume Prod role”
 
