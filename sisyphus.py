@@ -36,7 +36,7 @@ import urllib.parse
 from collections import Counter, defaultdict
 from pathlib import Path
 
-VERSION = "1.2"
+VERSION = "1.3"
 DEFAULT_MGMT_ACCOUNT = os.environ.get("MGMT_ACCOUNT_ID", "")
 DEFAULT_PROD_ACCOUNT = os.environ.get("PROD_ACCOUNT_ID", "")
 DEFAULT_REGIONS = os.environ.get("AWS_REVIEW_REGIONS", "ap-south-1,ap-south-2")
@@ -1014,6 +1014,7 @@ def analyze_instances(accounts: dict, source_ips: list[str] | None = None) -> tu
                     admin_unknown = {label: [] for _, label in ADMIN_PORTS}
                     admin_prefix = {label: [] for _, label in ADMIN_PORTS}
                     admin_ingress = []
+                    admin_rules = []
                     for sg in instance.get("SecurityGroups", []) or []:
                         group = sg_map.get(sg.get("GroupId"), {})
                         sg_id = sg.get("GroupId", "")
@@ -1036,6 +1037,9 @@ def analyze_instances(accounts: dict, source_ips: list[str] | None = None) -> tu
                                     if kind == "cidr":
                                         admin_sources[service].append(value)
                                         admin_ingress.append(f"{service}:{value} via {sg_id}")
+                                        admin_rules.append({"AdministrativeService": service, "Port": port,
+                                                            "AllowedSource": value, "SourceType": "CIDR",
+                                                            "SecurityGroupId": sg_id})
                                         if value in ("0.0.0.0/0", "::/0"):
                                             world_admin = True
                                     else:
@@ -1044,6 +1048,9 @@ def analyze_instances(accounts: dict, source_ips: list[str] | None = None) -> tu
                                         if kind == "prefix":
                                             admin_prefix[service].append(ref)
                                         admin_ingress.append(f"{service}:{ref} via {sg_id}")
+                                        admin_rules.append({"AdministrativeService": service, "Port": port,
+                                                            "AllowedSource": value, "SourceType": kind,
+                                                            "SecurityGroupId": sg_id})
                     ssm = ssm_info.get(iid, {})
                     has_public = bool(instance.get("PublicIpAddress"))
                     eice = instance.get("VpcId") in eice_vpcs
@@ -1100,6 +1107,7 @@ def analyze_instances(accounts: dict, source_ips: list[str] | None = None) -> tu
                         "RDPSources": ", ".join(sorted(set(admin_sources["RDP"] + admin_unknown["RDP"]))) or "None",
                         "WinRMSources": ", ".join(sorted(set(admin_sources["WinRM HTTP"] + admin_sources["WinRM HTTPS"] + admin_unknown["WinRM HTTP"] + admin_unknown["WinRM HTTPS"]))) or "None",
                         "AdminIngress": "; ".join(admin_ingress) or "None",
+                        "AdminRules": admin_rules,
                         "SourceIPAccess": "; ".join(source_verdicts),
                         "NACLId": (acl or {}).get("NetworkAclId", "Unknown"),
                         "WorldOpenRules": "; ".join(world_rules), "RiskFlags": ", ".join(flags),
@@ -1279,7 +1287,7 @@ ul {{ padding-left:22px; }} li {{ margin:6px 0; }} .small {{ font-size:12px; }} 
 @media print {{ header {{ background:#123b5d !important; -webkit-print-color-adjust:exact; }} .table-wrap {{ overflow:visible; }} th {{ position:static; }} body {{ font-size:10px; }} }}
 </style></head><body>
 <header><div class="kicker">Internal Audit · Cloud Security</div><h1>AWS Alternate Server Access Review</h1>
-<p>Production and management accounts · Generated {esc(meta['generated'])}</p><p>Regions: {esc(', '.join(meta['regions']))} · {'CloudTrail lookback: ' + str(meta['lookback']) + ' days' if include_cloudtrail else 'Configuration-only review · CloudTrail disabled'}</p></header>
+<p>Production and management accounts · Generated {esc(meta['generated'])}</p><p>Regions: {esc(', '.join(meta['regions']))} · {'CloudTrail lookback: ' + str(meta['lookback']) + ' days' if include_cloudtrail else 'Configuration-only review · CloudTrail disabled'}{(' · Endpoint IPs: ' + ', '.join(meta.get('source_ips') or [])) if meta.get('source_ips') else ''}</p></header>
 <main>
 <div class="alert"><strong>Scope note:</strong> Arcon is the client's approved access method, but Arcon activity is outside AWS IAM visibility. This review identifies the technical AWS paths that could bypass Arcon. It evaluates IAM policy entitlements, Identity Center assignments and instance-level security-group/NACL ingress. IAM permission does not by itself establish SSH connectivity: the source IP must also be permitted by the instance security group and subnet NACL.</div>
 <div class="kpis">{kpi_html}</div>
@@ -1298,6 +1306,14 @@ ul {{ padding-left:22px; }} li {{ margin:6px 0; }} .small {{ font-size:12px; }} 
 {('<h2>Observed access</h2><p class="muted">Recent CloudTrail events and SSM session history. Actual use may be incomplete because CloudTrail event history is limited.</p>' + html_table(['Account','Region','Time','Source','Event','Actor','Actor type','Source IP','Target'],observed_rows,'No recent server-access activity found.')) if include_cloudtrail else ''}
 <h2>Container and Kubernetes access</h2>
 {html_table(['Region','Resource type','Resource','State/version','Execute/endpoint','Context'],container_rows,'Container collection was skipped or returned no resources.')}
+<h2>Detailed CSV outputs</h2>
+<ul>
+<li><a href="ssm_access.csv">ssm_access.csv</a> — identities with SSM Session Manager or Run Command permissions and their online managed-instance targets.</li>
+<li><a href="ec2_ssh_access.csv">ec2_ssh_access.csv</a> — instances with SSH ingress, allowed source CIDRs, NACL, and IAM Instance Connect principals.</li>
+<li><a href="ssh_rules.csv">ssh_rules.csv</a> — every SSH rule attached to an instance, with source and security group.</li>
+<li><a href="identity_access.csv">identity_access.csv</a> — full IAM/Identity Center capability matrix.</li>
+<li><a href="instances.csv">instances.csv</a> — full EC2 inventory and administrative-port source detail.</li>
+</ul>
 <h2>Collection gaps</h2>
 {html_table(['Account','Region','Command','Error'],err_rows,'No collection errors.')}
 <div class="note"><strong>How to reconcile with Arcon</strong><br>
@@ -1313,7 +1329,8 @@ def render_markdown(meta, findings, rows, instances, exposure, observed, errors,
         f"Generated: {meta['generated']}  ",
         f"Accounts: {', '.join(meta['accounts'])}  ",
         f"Regions: {', '.join(meta['regions'])}  ",
-        "CloudTrail lookback: " + (str(meta['lookback']) + " days" if include_cloudtrail else "disabled — configuration-only review"), "",
+        "CloudTrail lookback: " + (str(meta['lookback']) + " days" if include_cloudtrail else "disabled — configuration-only review"),
+        *( ["Endpoint IPs: " + ", ".join(meta.get("source_ips") or []) ] if meta.get("source_ips") else [] ), "",
         "> Arcon is the approved access method. This review identifies AWS technical paths that could bypass it. "
         "Policy Allow means an action is permitted by identity policy; conditions, SCPs and resource policies must be validated.", "",
         "## Executive findings", "",
@@ -1335,7 +1352,13 @@ def render_markdown(meta, findings, rows, instances, exposure, observed, errors,
         lines += ["", "## Observed access", "", "| Account | Region | Time | Event | Actor | Source IP | Target |", "|---|---|---|---|---|---|---|"]
         for o in observed[:300]:
             lines.append(f"| {o['Account']} | {o['Region']} | {o['Time']} | {o['Event']} | {o['Actor']} | {o['SourceIP']} | {o['Target']} |")
-    lines += ["", "## Collection gaps", ""]
+    lines += ["", "## Detailed CSV outputs", "",
+              "- `ssm_access.csv` — identities with SSM shell/Run Command access and online targets.",
+              "- `ec2_ssh_access.csv` — SSH-enabled instances, allowed source CIDRs, NACL and EIC principals.",
+              "- `ssh_rules.csv` — one row per SSH security-group rule.",
+              "- `identity_access.csv` — full IAM and Identity Center entitlement matrix.",
+              "- `instances.csv` — full EC2 inventory with SG/NACL details.",
+              "", "## Collection gaps", ""]
     if errors:
         lines += [f"- {e.get('account')} / {e.get('region')}: {e.get('command')} — {e.get('error','')[:300]}" for e in errors]
     else:
@@ -1499,6 +1522,104 @@ def resolve_split_accounts(client: AwsClient, mode: str, current: str, master: s
     return management_id, prod_id
 
 
+
+def build_ssm_access_rows(access_rows: list[dict], instances: list[dict]) -> list[dict]:
+    online = defaultdict(list)
+    managed = defaultdict(list)
+    for instance in instances:
+        if instance.get("SSMManaged"):
+            managed[instance["Account"]].append(instance["InstanceId"])
+        if instance.get("SSMStatus") == "Online":
+            online[instance["Account"]].append(instance["InstanceId"])
+    grouped = {}
+    for row in access_rows:
+        shell = row["capabilities"].get("ssm_shell", {}).get("status", "No")
+        run = row["capabilities"].get("ssm_run", {}).get("status", "No")
+        if shell not in ("Allow", "Conditional") and run not in ("Allow", "Conditional"):
+            continue
+        key = (row["account"], row["identity"])
+        item = grouped.setdefault(key, {
+            "Account": row["account"], "Identity": row["identity"], "Source": row["source"],
+            "RoleOrPermissionSet": set(), "Conditions": set(), "Arcon": row.get("arcon", "Not checked"),
+            "SSMShell": "No", "SSMRunCommand": "No", "Console": row.get("console", ""),
+            "MFA": row.get("mfa", ""), "LastUsed": row.get("last_used", ""),
+        })
+        item["RoleOrPermissionSet"].add(row.get("role_or_pset", ""))
+        if row.get("conditions"):
+            item["Conditions"].add(row["conditions"])
+        if shell in ("Allow", "Conditional"):
+            item["SSMShell"] = shell
+        if run in ("Allow", "Conditional"):
+            item["SSMRunCommand"] = run
+        if row.get("arcon") == "No":
+            item["Arcon"] = "No"
+    out = []
+    for (account, identity), item in sorted(grouped.items()):
+        targets = online.get(account, [])
+        out.append({
+            "Account": account, "Identity": identity, "Source": item["Source"],
+            "RoleOrPermissionSet": "; ".join(sorted(x for x in item["RoleOrPermissionSet"] if x)),
+            "Conditions": "; ".join(sorted(x for x in item["Conditions"] if x)),
+            "Arcon": item["Arcon"], "SSMShell": item["SSMShell"],
+            "SSMRunCommand": item["SSMRunCommand"], "Console": item["Console"], "MFA": item["MFA"],
+            "LastUsed": item["LastUsed"], "ManagedInstanceCount": len(managed.get(account, [])),
+            "OnlineInstanceCount": len(targets), "OnlineTargetInstances": ", ".join(targets),
+            "Note": "Action-level IAM match. Resource restrictions and SCPs may limit which managed instances are reachable.",
+        })
+    return out
+
+
+def build_ssh_instance_rows(instances: list[dict], access_rows: list[dict]) -> list[dict]:
+    eic = defaultdict(list)
+    for row in access_rows:
+        if row["capabilities"].get("eic", {}).get("status") in ("Allow", "Conditional"):
+            eic[row["account"]].append(row["identity"])
+    out = []
+    for instance in instances:
+        rules = [r for r in instance.get("AdminRules", []) if r.get("AdministrativeService") == "SSH"]
+        if not rules:
+            continue
+        cidrs = sorted({r["AllowedSource"] for r in rules if r.get("SourceType") == "CIDR"})
+        refs = sorted({r["AllowedSource"] for r in rules if r.get("SourceType") != "CIDR"})
+        tested = []
+        for verdict in (instance.get("SourceIPAccess") or "").split("; "):
+            if verdict and "SSH=ALLOW" in verdict:
+                tested.append(verdict.split(":", 1)[0])
+        out.append({
+            "Account": instance["Account"], "Region": instance["Region"],
+            "InstanceId": instance["InstanceId"], "Name": instance["Name"], "State": instance["State"],
+            "PrivateIP": instance["PrivateIP"], "PublicIP": instance["PublicIP"],
+            "SSHAllowedCIDRs": ", ".join(cidrs) or "None",
+            "SSHReferenceOnlySources": ", ".join(refs) or "None",
+            "SSHWorldOpen": "Yes" if any(c in ("0.0.0.0/0", "::/0") for c in cidrs) else "No",
+            "NACLId": instance.get("NACLId", ""), "SourceIPResult": instance.get("SourceIPAccess", ""),
+            "SourceIPsAllowedSSH": ", ".join(tested) or "None",
+            "KeyName": instance.get("KeyName", ""), "SSMManaged": "Yes" if instance.get("SSMManaged") else "No",
+            "SSMStatus": instance.get("SSMStatus", ""),
+            "EICEndpointInVpc": "Yes" if instance.get("EICEndpointInVpc") else "No",
+            "IAMInstanceConnectPrincipals": "; ".join(sorted(set(eic.get(instance["Account"], [])))) or "None",
+            "Note": "Direct SSH with a key cannot be attributed to an IAM identity from AWS configuration. Source CIDRs define network eligibility; IAM Instance Connect users are listed separately.",
+        })
+    return out
+
+
+def build_ssh_rule_rows(instances: list[dict]) -> list[dict]:
+    out = []
+    for instance in instances:
+        for rule in instance.get("AdminRules", []):
+            if rule.get("AdministrativeService") != "SSH":
+                continue
+            out.append({
+                "Account": instance["Account"], "Region": instance["Region"],
+                "InstanceId": instance["InstanceId"], "Name": instance["Name"],
+                "PublicIP": instance["PublicIP"], "Port": rule.get("Port", 22),
+                "AllowedSource": rule.get("AllowedSource", ""), "SourceType": rule.get("SourceType", ""),
+                "SecurityGroupId": rule.get("SecurityGroupId", ""), "NACLId": instance.get("NACLId", ""),
+                "SourceIPResult": instance.get("SourceIPAccess", ""),
+            })
+    return out
+
+
 def generate_report(out_root: Path, accounts: dict, idc_data: dict | None, regions: list[str],
                     lookback: int, errors: list, roster: set[str], commands: list,
                     source_ips: list[str] | None = None, include_cloudtrail: bool = False) -> int:
@@ -1527,10 +1648,14 @@ def generate_report(out_root: Path, accounts: dict, idc_data: dict | None, regio
             item[key] = row["capabilities"].get(key, {}).get("status", "No")
         csv_rows.append(item)
     report_csv(out_root / "identity_access.csv", headers, csv_rows)
-    report_csv(out_root / "instances.csv", list(instances[0].keys()) if instances else
-               ["Account", "Region", "InstanceId", "Name"], instances)
-    report_csv(out_root / "direct_exposure.csv", list(exposure[0].keys()) if exposure else
-               ["Account", "Region", "InstanceId", "Name"], exposure)
+    instance_headers = [
+        "Account", "Region", "InstanceId", "Name", "State", "Type", "Platform", "PrivateIP", "PublicIP",
+        "VpcId", "SubnetId", "IAMInstanceProfile", "KeyName", "SSMManaged", "SSMStatus",
+        "EICEndpointInVpc", "SerialConsoleAccountEnabled", "SecurityGroups", "SSHSources", "RDPSources",
+        "WinRMSources", "AdminIngress", "SourceIPAccess", "NACLId", "WorldOpenRules", "RiskFlags", "Environment",
+    ]
+    report_csv(out_root / "instances.csv", instance_headers, instances)
+    report_csv(out_root / "direct_exposure.csv", instance_headers, exposure)
     report_csv(out_root / "observed_access.csv",
                ["Account", "Region", "Time", "AccessType", "Event", "Actor", "ActorType", "SourceIP", "Target", "Status", "Evidence"],
                observed)
@@ -1543,6 +1668,21 @@ def generate_report(out_root: Path, accounts: dict, idc_data: dict | None, regio
                  "Detail": f"Public endpoint: {c.get('EndpointPublicAccess')}",
                  "Cluster": f"Access entries: {len(c.get('AccessEntries', []))}"} for c in containers["eks"]])
     report_csv(out_root / "collection_errors.csv", ["account", "region", "command", "error"], errors)
+    ssm_rows = build_ssm_access_rows(access_rows, instances)
+    ssh_rows = build_ssh_instance_rows(instances, access_rows)
+    ssh_rule_rows = build_ssh_rule_rows(instances)
+    report_csv(out_root / "ssm_access.csv",
+               ["Account", "Identity", "Source", "RoleOrPermissionSet", "Conditions", "Arcon",
+                "SSMShell", "SSMRunCommand", "Console", "MFA", "LastUsed", "ManagedInstanceCount",
+                "OnlineInstanceCount", "OnlineTargetInstances", "Note"], ssm_rows)
+    report_csv(out_root / "ec2_ssh_access.csv",
+               ["Account", "Region", "InstanceId", "Name", "State", "PrivateIP", "PublicIP",
+                "SSHAllowedCIDRs", "SSHReferenceOnlySources", "SSHWorldOpen", "NACLId",
+                "SourceIPResult", "SourceIPsAllowedSSH", "KeyName", "SSMManaged", "SSMStatus",
+                "EICEndpointInVpc", "IAMInstanceConnectPrincipals", "Note"], ssh_rows)
+    report_csv(out_root / "ssh_rules.csv",
+               ["Account", "Region", "InstanceId", "Name", "PublicIP", "Port", "AllowedSource",
+                "SourceType", "SecurityGroupId", "NACLId", "SourceIPResult"], ssh_rule_rows)
     write_json(out_root / "policy_evidence.json", evidence)
     account_ids = {label: bundle.get("account_id", "") for label, bundle in accounts.items()}
     write_json(out_root / "report_data.json", {
@@ -1554,7 +1694,7 @@ def generate_report(out_root: Path, accounts: dict, idc_data: dict | None, regio
         "direct_exposure": exposure, "observed": observed, "containers": containers, "errors": errors,
     })
     meta = {"generated": utcnow(), "regions": regions, "lookback": lookback,
-            "accounts": ["production", "management"]}
+            "accounts": ["production", "management"], "source_ips": source_ips or []}
     html_doc = render_html(meta, findings, access_rows, instances, exposure, observed, errors,
                            containers, accounts, len(roster), include_cloudtrail)
     (out_root / "server_access_report.html").write_text(html_doc, encoding="utf-8")

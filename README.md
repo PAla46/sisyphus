@@ -230,7 +230,10 @@ server-access-final/
 ├── server_access_report.html       Management-ready report
 ├── server_access_report.md         Markdown version
 ├── identity_access.csv             Full principal/account entitlement matrix
-├── instances.csv                   EC2 inventory and exposure flags
+├── ssm_access.csv                  People/roles with SSM shell or Run Command access and targets
+├── ec2_ssh_access.csv              SSH-enabled instances, allowed CIDRs and EIC principals
+├── ssh_rules.csv                   One row per SSH security-group rule
+├── instances.csv                   EC2 inventory with SG/NACL details
 ├── direct_exposure.csv             Instances with world-open security groups
 ├── observed_access.csv             Empty unless --include-cloudtrail is used
 ├── container_access.csv            ECS/EKS access inventory
