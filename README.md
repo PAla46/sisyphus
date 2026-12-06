@@ -25,15 +25,17 @@ It reviews both the management and production accounts and answers four question
 
 ## Quick start (recommended)
 
-No account IDs, mode, or `chmod` are normally required.
+No `chmod` is required. Prod is supplied explicitly; management account and Identity Center region are still auto-detected.
 
 ### Management CloudShell
 
 ```bash
-python3 sisyphus.py
+python3 sisyphus.py \
+  --mode collect-management \
+  --prod-account-id <production-account-id>
 ```
 
-The script auto-detects the management account and discovers Prod from the organization account names. It writes:
+This writes:
 
 ```text
 server-access-management/management_bundle.json.gz
@@ -46,10 +48,12 @@ Download that file from CloudShell.
 Open CloudShell in the production account and run:
 
 ```bash
-python3 sisyphus.py
+python3 sisyphus.py \
+  --mode collect-prod \
+  --prod-account-id <production-account-id>
 ```
 
-It auto-detects that the current account is a member account and writes:
+The script verifies that the current account matches the supplied Prod account ID. It writes:
 
 ```text
 server-access-prod/prod_bundle.json.gz
@@ -65,15 +69,15 @@ Put both bundles in the current directory, then run:
 python3 sisyphus.py --mode merge
 ```
 
-The merge auto-finds `management_bundle.json.gz` and `prod_bundle.json.gz`, automatically uses `./arcon-approved-users.csv` when present, and writes `server-access-final/server_access_report.html`.
+The merge auto-finds `management_bundle.json.gz` and `prod_bundle.json.gz`, uses `./arcon-approved-users.csv` when present, and writes `server-access-final/server_access_report.html`.
 
-If account discovery is ambiguous, these optional environment variables can be set without changing the command:
+If you do not want to repeat the Prod ID, set it once:
 
 ```bash
-export PROD_ACCOUNT_NAME="<production-account-name>"
-export MGMT_ACCOUNT_ID="<management-account-id>"
 export PROD_ACCOUNT_ID="<production-account-id>"
 ```
+
+Then use `--mode collect-management` and `--mode collect-prod` without repeating the ID.
 
 ## Why Arcon is not queried directly
 

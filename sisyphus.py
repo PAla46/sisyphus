@@ -42,7 +42,6 @@ DEFAULT_REGIONS = os.environ.get("AWS_REVIEW_REGIONS", "ap-south-1,ap-south-2")
 DEFAULT_IDC_REGION = os.environ.get("IDC_REGION", "ap-south-1")
 DEFAULT_ARCON_ROSTER = os.environ.get("ARCON_ROSTER", "")
 DEFAULT_PROD_ROLE = os.environ.get("PROD_ROLE_NAME", "OrganizationAccountAccessRole")
-DEFAULT_PROD_NAME = os.environ.get("PROD_ACCOUNT_NAME", "prod")
 REDACTED = "<redacted>"
 
 CAPABILITIES = [
@@ -1268,19 +1267,9 @@ def detect_mode(session: AwsClient, args, regions: list[str]) -> tuple[str, str,
 def discover_prod_account(session: AwsClient, current: str, args) -> str:
     if args.prod_account_id:
         return args.prod_account_id
-    response = session.call(["organizations", "list-accounts"], allow_fail=True) or {}
-    accounts = [a for a in response.get("Accounts", []) if a.get("Status") == "ACTIVE"]
-    target = (args.prod_account_name or "prod").strip().casefold()
-    exact = [a for a in accounts if (a.get("Name") or "").strip().casefold() == target]
-    candidates = exact or [a for a in accounts if target in (a.get("Name") or "").casefold()]
-    candidates = [a for a in candidates if a.get("Id") != current]
-    if len(candidates) == 1:
-        return candidates[0]["Id"]
-    if len(candidates) > 1:
-        choices = ", ".join(f"{a.get('Name')} ({a.get('Id')})" for a in candidates)
-        raise RuntimeError(f"Multiple production account candidates: {choices}. Set --prod-account-id.")
     raise RuntimeError(
-        "Unable to discover the production account. Set --prod-account-id or PROD_ACCOUNT_ID."
+        "The production account ID must be supplied explicitly in management mode. "
+        "Use --prod-account-id <id> or set PROD_ACCOUNT_ID. Account-name discovery is intentionally disabled."
     )
 
 
@@ -1416,8 +1405,6 @@ def main() -> int:
                         help="Optional; usually auto-detected from STS/Organizations.")
     parser.add_argument("--prod-account-id", default=DEFAULT_PROD_ACCOUNT,
                         help="Optional; auto-detected by account name in the management account.")
-    parser.add_argument("--prod-account-name", default=DEFAULT_PROD_NAME,
-                        help="Account-name pattern used to discover Prod when --prod-account-id is omitted.")
     parser.add_argument("--regions", default=DEFAULT_REGIONS, help="Comma-separated workload regions.")
     parser.add_argument("--idc-region", default=DEFAULT_IDC_REGION,
                         help="Identity Center API region; discovery also tries ap-south-1 and us-east-1.")
