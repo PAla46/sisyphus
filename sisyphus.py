@@ -1018,7 +1018,7 @@ def build_findings(rows: list[dict], instances: list[dict], exposure: list[dict]
         findings.append(f"IAM Identity Center assignments account for {len(unique)} user-account entitlements across the reviewed accounts.")
     direct_users = [r for r in rows if r['source'] == 'IAM user' and any(v['status'] in ('Allow','Conditional') for v in r['capabilities'].values())]
     if direct_users:
-        findings.append(f"{len(direct_users)} direct IAM users have at least one alternate server-access capability; these bypass Identity Center and require individual validation.")
+        findings.append(f"{len(direct_users)} direct IAM user-account entitlements have at least one alternate server-access capability; these bypass Identity Center and require individual validation.")
     roles = [r for r in rows if r['source'].startswith('IAM role') and any(v['status'] in ('Allow','Conditional') for v in r['capabilities'].values())]
     if roles:
         findings.append(f"{len(roles)} non-Identity-Center IAM roles are human/federated/cross-account assumable and carry at least one server-access capability.")
@@ -1033,10 +1033,14 @@ def build_findings(rows: list[dict], instances: list[dict], exposure: list[dict]
     for label, bundle in accounts.items():
         summary = (bundle.get('summary') or {}).get('SummaryMap', {})
         mfa = summary.get('AccountMFAEnabled')
-        root_rows = [x for x in bundle.get('credential_report', []) if x.get('user') == '<root_account>']
-        last_used = root_rows[0].get('password_last_used', 'unknown') if root_rows else 'unknown'
-        root_notes.append(f"{label}: root MFA {'enabled' if mfa == 1 else 'not confirmed'}, last root password use {last_used}")
-    findings.append("AWS account root remains an alternate path independent of Identity Center and Arcon; " + "; ".join(root_notes) + ".")
+        password = summary.get('AccountPasswordPresent')
+        access_keys = summary.get('AccountAccessKeysPresent')
+        root_notes.append(
+            f"{label}: root console password {'present' if password == 1 else 'not present'}, "
+            f"root access keys {'present' if access_keys == 1 else 'not present'}, "
+            f"MFA {'enabled' if mfa == 1 else 'disabled'}"
+        )
+    findings.append("AWS account root credentials exist independently of Identity Center and Arcon. " + "; ".join(root_notes) + ".")
     if observed:
         findings.append(f"{len(observed)} recent server-access events or SSM sessions were observed in CloudTrail/SSM history; use the Observed Access sheet to reconcile actual use.")
     return findings
