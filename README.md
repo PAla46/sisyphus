@@ -123,8 +123,8 @@ If both accounts are configured as SSO profiles:
 
 ```bash
 ./aws_server_access_review.py \
-  --management-profile jfl-root-readonly \
-  --prod-profile jfl-prod-readonly \
+  --management-profile management-readonly \
+  --prod-profile production-readonly \
   --management-account-id <management-account-id> \
   --prod-account-id <production-account-id> \
   --regions ap-south-1,ap-south-2 \
