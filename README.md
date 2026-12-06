@@ -1,0 +1,202 @@
+# AWS Alternate Server Access Review
+
+## Purpose
+
+`aws_server_access_review.py` is a read-only CloudShell assessment for an AWS Organization. It identifies **technical AWS paths that could bypass Arcon**, the client's approved server-access method.
+
+It reviews both the management and production accounts and answers four questions:
+
+1. **Who can reach a server indirectly through AWS control-plane permissions?**
+   - Launch/reconfigure EC2, attach IAM roles, retrieve Windows passwords, access volume/snapshot data.
+   - Open SSM Session Manager shells or run SSM commands.
+   - Use EC2 Instance Connect or the EC2 serial console.
+   - Use ECS Exec or the EKS Kubernetes API.
+2. **Which humans hold those permissions?**
+   - IAM Identity Center users and groups, via their account assignments and permission-set IAM roles.
+   - Direct IAM users and their groups.
+   - Human, federated or cross-account assumable IAM roles.
+3. **Which servers are exposed or connectable?**
+   - EC2 inventory, public IPs, IAM instance profiles, key pairs and SSM status.
+   - Security-group ingress from `0.0.0.0/0` or `::/0`, especially SSH, RDP, WinRM or all ports.
+   - EC2 Instance Connect endpoints and account-level serial-console enablement.
+4. **What access was actually observed?**
+   - CloudTrail management-event history for launch, SSM, Instance Connect, serial console, key, password and console-login events.
+   - SSM session history.
+
+## Why Arcon is not queried directly
+
+Arcon is a PAM layer outside AWS IAM. AWS APIs cannot determine whether a person used Arcon or was approved inside Arcon. The script therefore reports every alternate AWS technical path and, optionally, compares identities with an exported Arcon user roster.
+
+Supply the roster using `--arcon-roster`. Any matched identity is marked `Yes`; an identity with server-access permissions that is not in the roster is marked `No` and needs review.
+
+Example roster (`arcon-approved-users.csv`):
+
+```csv
+UserName,Email,Role
+Deepak Sharma,deepak.sharma@example.com,Server Admin
+john.doe,john.doe@example.com,Windows Admin
+```
+
+A template is included as `arcon-approved-users-template.csv`. Any cell containing a username, email, display name or email local-part can match. Column names are not mandatory.
+
+## Prerequisites
+
+Run the script from **CloudShell in the management account**:
+
+- Management account: `<management-account-id>`
+- Production account: `<production-account-id>`
+- Identity Center home region: `ap-south-1` by default; the script also tries `us-east-1`
+- Workload regions: `ap-south-1,ap-south-2`
+
+The management identity needs read-only access to:
+
+```text
+sts:GetCallerIdentity
+sts:AssumeRole                         (only for the production read role)
+organizations:DescribeOrganization
+organizations:ListAccounts
+organizations:ListPolicies
+sso-admin:ListInstances
+sso-admin:ListPermissionSets
+sso-admin:DescribePermissionSet
+sso-admin:ListAccountAssignments
+identitystore:ListUsers
+identitystore:ListGroups
+identitystore:ListGroupMembershipsForMember
+iam:GetAccountAuthorizationDetails
+iam:GetAccountSummary
+iam:GetAccountPasswordPolicy
+iam:GenerateCredentialReport
+iam:GetCredentialReport
+iam:GetPolicy
+iam:GetPolicyVersion
+ec2:DescribeInstances
+ec2:DescribeSecurityGroups
+ec2:DescribeNetworkAcls
+ec2:DescribeSubnets
+ec2:DescribeKeyPairs
+ec2:DescribeInstanceConnectEndpoints
+ec2:GetSerialConsoleAccessStatus
+ssm:DescribeInstanceInformation
+ssm:DescribeSessions
+cloudtrail:LookupEvents
+ecs:ListClusters
+ecs:DescribeClusters
+ecs:ListServices
+ecs:DescribeServices
+eks:ListClusters
+eks:DescribeCluster
+eks:ListAccessEntries
+eks:DescribeAccessEntry
+eks:ListAssociatedAccessPolicies
+```
+
+The production role/profile needs the same account-level read permissions for IAM, EC2, SSM, CloudTrail, ECS and EKS.
+
+Recommended managed policies for the audit role are `SecurityAudit` and `ReadOnlyAccess`, plus the explicit `sso-admin`/`identitystore` read permissions above. **Do not use write permissions for this assessment.**
+
+## Running
+
+Make the script executable:
+
+```bash
+chmod +x aws_server_access_review.py
+```
+
+### Option A: management CloudShell assumes the standard organization role
+
+```bash
+./aws_server_access_review.py \
+  --management-profile default \
+  --prod-role-arn arn:aws:iam::<production-account-id>:role/OrganizationAccountAccessRole \
+  --management-account-id <management-account-id> \
+  --prod-account-id <production-account-id> \
+  --regions ap-south-1,ap-south-2 \
+  --idc-region ap-south-1 \
+  --cloudtrail-lookback-days 30 \
+  --arcon-roster ./arcon-approved-users.csv
+```
+
+### Option B: separate AWS CLI profiles
+
+If both accounts are configured as SSO profiles:
+
+```bash
+./aws_server_access_review.py \
+  --management-profile jfl-root-readonly \
+  --prod-profile jfl-prod-readonly \
+  --management-account-id <management-account-id> \
+  --prod-account-id <production-account-id> \
+  --regions ap-south-1,ap-south-2 \
+  --idc-region ap-south-1 \
+  --arcon-roster ./arcon-approved-users.csv
+```
+
+### Faster first pass
+
+CloudTrail event-history collection performs multiple queries and can take several minutes. To run the entitlement and server-exposure review first:
+
+```bash
+./aws_server_access_review.py \
+  --management-profile default \
+  --prod-role-arn arn:aws:iam::<production-account-id>:role/OrganizationAccountAccessRole \
+  --skip-cloudtrail \
+  --skip-containers
+```
+
+Useful options:
+
+```text
+--skip-cloudtrail               Skip observed CloudTrail activity
+--skip-containers               Skip ECS and EKS inventory
+--cloudtrail-lookback-days 30   CloudTrail event-history lookback (maximum 90)
+--output-dir PATH               Choose a specific output folder
+```
+
+## Output
+
+The script creates a timestamped folder with:
+
+```text
+server-access-review-YYYYMMDD-HHMMSS/
+├── server_access_report.html       Management-ready report
+├── server_access_report.md         Markdown version
+├── identity_access.csv             Full principal/account entitlement matrix
+├── instances.csv                   EC2 inventory and exposure flags
+├── direct_exposure.csv             Instances with world-open security groups
+├── observed_access.csv             CloudTrail and SSM session activity
+├── container_access.csv            ECS/EKS access inventory
+├── collection_errors.csv           Permission or collection gaps
+├── policy_evidence.json            Matching policy statements and actions
+├── report_data.json                Structured report data
+└── raw/                            Original AWS CLI responses
+```
+
+Output files are permission-restricted because they contain staff identities and security-sensitive configuration.
+
+## How to read the result
+
+- **Allow** — an identity-based policy statement permits the action.
+- **Conditional** — a policy condition is present. The condition, resource scope and MFA context must be validated in IAM Policy Simulator or with the application owner.
+- **Denied** — an explicit IAM deny matches the action. **Denied (conditional)** means the deny applies only when its condition is met; review the context. Service control policies can impose additional restrictions and are not fully evaluated.
+- **No** — no matching allow was found in the retrieved identity policies.
+
+The report is an **entitlement and exposure review**, not an exploitation test. It does not prove that a person used an alternate path. Confirm findings with:
+
+- IAM Policy Simulator and the actual resource ARNs.
+- AWS CloudTrail events and SSM session history.
+- Arcon session/approval records.
+- VPC route tables, network ACLs and security groups.
+- Business owners for legitimate administrative and automation use.
+
+## Collection gaps to review
+
+`collection_errors.csv` must be reviewed before issuing the report. Common expected causes are:
+
+- CloudShell role lacks `sso-admin` or `identitystore` permissions.
+- Production role name differs from `OrganizationAccountAccessRole`.
+- The selected regions are not enabled in an account.
+- EKS access-entry APIs are denied.
+- CloudTrail event history is restricted or older than 90 days.
+
+Do not treat an empty result as evidence of no access if collection errors are present.

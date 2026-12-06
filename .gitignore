@@ -1,0 +1,7 @@
+server-access-review-*/
+__pycache__/
+*.pyc
+.env
+*.html
+*.csv
+!arcon-approved-users-template.csv
